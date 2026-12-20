@@ -326,17 +326,22 @@ func diffRoutes(desired, actual []string) (toAdd, toRemove []string) {
 	return toAdd, toRemove
 }
 
+// tableAbsent reports whether the output of `ip route show table` states that the kernel
+// holds no such table. `tailscaled` makes table 52 only when it installs a route, so an
+// absent table is a normal state and means an empty route list.
+func tableAbsent(output []byte) bool {
+	return strings.Contains(string(output), "FIB table does not exist")
+}
+
 // listNsTableRoutes reads routing table 52 from inside a namespace and returns
 // the route destinations (subnet routes accepted by tailscaled via --accept-routes).
 func (m *Manager) listNsTableRoutes(nsName string, infraSubnet string) ([]string, error) {
 	out, err := m.run("ip", "netns", "exec", nsName, "ip", "route", "show", "table", "52")
-	if err != nil && tableIsEmpty(string(out)) {
-		// tailscaled creates table 52 when it comes up. A tailnet that waits for its
-		// login holds no table yet, which is no failure: it serves no route.
-		return nil, nil
-	}
 	if err != nil {
-		return nil, fmt.Errorf("ip netns exec %s ip route show table 52: %w", nsName, err)
+		if tableAbsent(out) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("ip netns exec %s ip route show table 52: %w (%s)", nsName, err, strings.TrimSpace(string(out)))
 	}
 	return parseTableRoutes(string(out), infraSubnet), nil
 }
@@ -346,7 +351,10 @@ func (m *Manager) listNsTableRoutes(nsName string, infraSubnet string) ([]string
 func (m *Manager) listNsTableRoutesV6(nsName string) ([]string, error) {
 	out, err := m.run("ip", "netns", "exec", nsName, "ip", "-6", "route", "show", "table", "52")
 	if err != nil {
-		return nil, fmt.Errorf("ip netns exec %s ip -6 route show table 52: %w", nsName, err)
+		if tableAbsent(out) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("ip netns exec %s ip -6 route show table 52: %w (%s)", nsName, err, strings.TrimSpace(string(out)))
 	}
 	var routes []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -466,8 +474,13 @@ func (m *Manager) skipReasonForRoute(dest string, v6 bool) string {
 // that runs its own tailscaled answers for every IPv6 address of every tailnet out of the
 // table 52, and the reconcile cycle runs every ten seconds, therefore one line for each
 // destination filled the log of the host. See issue #273.
-func (m *Manager) filterWritableRoutes(candidates []string, v6 bool) []string {
+//
+// The lines reach the log only when the set of skipped destinations or a reason changes
+// for the tailnet and the address family. A host tailscaled keeps the same set for hours,
+// and a line on every tick hid the other lines of the journal. See issue #522.
+func (m *Manager) filterWritableRoutes(tailnetID string, candidates []string, v6 bool) []string {
 	if len(candidates) == 0 {
+		m.recordSkipLines(tailnetID, v6, "", nil)
 		return candidates
 	}
 	out := make([]string, 0, len(candidates))
@@ -483,38 +496,51 @@ func (m *Manager) filterWritableRoutes(candidates []string, v6 bool) []string {
 		}
 		out = append(out, dest)
 	}
+	var lines []string
+	var signature []string
 	for _, reason := range slices.Sorted(maps.Keys(skipped)) {
 		dests := skipped[reason]
-		line := fmt.Sprintf("hostaccess: the daemon writes no route to %d addresses, %s among them, because %s",
-			len(dests), dests[0], reason)
+		// The order of the candidates changes from tick to tick, so the sorted set names
+		// the skip and the example in the line is stable.
+		slices.Sort(dests)
+		signature = append(signature, reason+"\x00"+strings.Join(dests, "\x00"))
 		if len(dests) == 1 {
-			line = fmt.Sprintf("hostaccess: the daemon writes no route to %s, because %s", dests[0], reason)
+			lines = append(lines, fmt.Sprintf("hostaccess: the daemon writes no route to %s, because %s", dests[0], reason))
+			continue
 		}
-		if m.shouldLogSkip(line) {
-			log.Print(line)
-		}
+		lines = append(lines, fmt.Sprintf("hostaccess: the daemon writes no route to %d addresses, %s among them, because %s",
+			len(dests), dests[0], reason))
 	}
+	m.recordSkipLines(tailnetID, v6, strings.Join(signature, "\n"), lines)
 	return out
 }
 
-// skipLogInterval is how long the same "writes no route" line stays out of the log after
-// it reached it.
-const skipLogInterval = time.Hour
+// recordSkipLines writes the skip lines when the signature differs from the signature of
+// the previous tick for the same tailnet and address family. An empty set clears the memory, so a set
+// that returns after it was gone reaches the log again.
+func (m *Manager) recordSkipLines(tailnetID string, v6 bool, signature string, lines []string) {
+	key := tailnetID + "|v4"
+	if v6 {
+		key = tailnetID + "|v6"
+	}
+	m.mu.Lock()
+	changed := m.reportedSkips[key] != signature
+	if signature == "" {
+		delete(m.reportedSkips, key)
+	} else {
+		if m.reportedSkips == nil {
+			m.reportedSkips = make(map[string]string)
+		}
+		m.reportedSkips[key] = signature
+	}
+	m.mu.Unlock()
 
-// shouldLogSkip reports whether line reaches the log now: the first time, and again once
-// skipLogInterval has passed.
-func (m *Manager) shouldLogSkip(line string) bool {
-	m.skipMu.Lock()
-	defer m.skipMu.Unlock()
-	now := time.Now()
-	if last, ok := m.skipLogged[line]; ok && now.Sub(last) < skipLogInterval {
-		return false
+	if !changed {
+		return
 	}
-	if m.skipLogged == nil {
-		m.skipLogged = make(map[string]time.Time)
+	for _, line := range lines {
+		log.Print(line)
 	}
-	m.skipLogged[line] = now
-	return true
 }
 
 // hostRouteRuleArgs returns the arguments of one `ip rule` command of the daemon. The
@@ -710,8 +736,8 @@ func (m *Manager) SyncHostRoutes(peers TailnetPeers) error {
 	// route. Peer IPs are CGNAT (or fd7a:115c:a1e0::/48) so they never
 	// overlap a real LAN; the filter is meaningful for accepted subnet
 	// routes from table 52. See issue #21.
-	wantV4 = m.filterWritableRoutes(wantV4, false)
-	wantV6 = m.filterWritableRoutes(wantV6, true)
+	wantV4 = m.filterWritableRoutes(peers.TailnetID, wantV4, false)
+	wantV6 = m.filterWritableRoutes(peers.TailnetID, wantV6, true)
 
 	// Gather the routes that the route table holds now
 	showV4 := m.routeArgs(false, "route", "show")
@@ -741,8 +767,8 @@ func (m *Manager) SyncHostRoutes(peers TailnetPeers) error {
 	// route to its own device, so the route flapped between the tailnets on every tick.
 	// The tailnet that wrote the route first keeps it, and the other one takes it over
 	// once that route goes away.
-	wantV4 = m.dropSiblingRoutes(wantV4, siblingRouteDevices(string(v4Out), vethDev), vethDev)
-	wantV6 = m.dropSiblingRoutes(wantV6, siblingRouteDevices(string(v6Out), vethDev), vethDev)
+	wantV4 = m.dropSiblingRoutes(peers.TailnetID, wantV4, siblingRouteDevices(string(v4Out), vethDev), vethDev, false)
+	wantV6 = m.dropSiblingRoutes(peers.TailnetID, wantV6, siblingRouteDevices(string(v6Out), vethDev), vethDev, true)
 
 	addV4, delV4 := diffRoutes(wantV4, actualV4)
 	addV6, delV6 := diffRoutes(wantV6, actualV6)
@@ -809,24 +835,26 @@ func siblingRouteDevices(output string, vethDev string) map[string]string {
 	return out
 }
 
+// siblingSkips marks the memory of the skip lines that dropSiblingRoutes writes, so the
+// lines of filterWritableRoutes for the same tailnet keep a memory of their own.
+const siblingSkips = "|sibling"
+
 // dropSiblingRoutes returns want without the destinations that another tailnet already
-// routes, and it records one line for them, at most once per skipLogInterval.
-func (m *Manager) dropSiblingRoutes(want []string, siblings map[string]string, vethDev string) []string {
-	if len(siblings) == 0 {
-		return want
-	}
+// routes. It records one line for each of them when the set changes, as recordSkipLines
+// does for the other skipped routes.
+func (m *Manager) dropSiblingRoutes(tailnetID string, want []string, siblings map[string]string, vethDev string, v6 bool) []string {
 	out := make([]string, 0, len(want))
+	var lines []string
 	for _, dest := range want {
 		if dev, taken := siblings[hostRouteKey(dest)]; taken {
-			line := fmt.Sprintf("hostaccess: the daemon writes no route to %s on %s, because another tailnet routes that address on %s",
-				dest, vethDev, dev)
-			if m.shouldLogSkip(line) {
-				log.Print(line)
-			}
+			lines = append(lines, fmt.Sprintf("hostaccess: the daemon writes no route to %s on %s, because another tailnet routes that address on %s",
+				dest, vethDev, dev))
 			continue
 		}
 		out = append(out, dest)
 	}
+	slices.Sort(lines)
+	m.recordSkipLines(tailnetID+siblingSkips, v6, strings.Join(lines, "\n"), lines)
 	return out
 }
 

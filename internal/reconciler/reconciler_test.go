@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,9 +20,9 @@ import (
 
 func TestSafeStateDir(t *testing.T) {
 	valid := map[string]string{
-		"corp-prod": filepath.Join(daemon.DefaultStateDir, "corp-prod"),
-		"personal":  filepath.Join(daemon.DefaultStateDir, "personal"),
-		"a.b_c-1":   filepath.Join(daemon.DefaultStateDir, "a.b_c-1"),
+		"corp-prod": filepath.Join(StateDir, "corp-prod"),
+		"personal":  filepath.Join(StateDir, "personal"),
+		"a.b_c-1":   filepath.Join(StateDir, "a.b_c-1"),
 	}
 	for id, want := range valid {
 		got, ok := safeStateDir(id)
@@ -49,9 +50,12 @@ type mockNS struct {
 	legacy     int    // the count that RemoveLegacyForwardRules returns
 	forwarding string // the value that NamespaceForwarding returns
 
-	pathNames   []string // the namespace of each EnsureForwardPath call, in order
-	pathWritten []string // the rules that EnsureForwardPath returns
-	pathErr     error    // the error that EnsureForwardPath returns
+	pathNames      []string // the namespace of each EnsureForwardPath call, in order
+	pathWritten    []string // the rules that EnsureForwardPath returns
+	pathErr        error    // the error that EnsureForwardPath returns
+	hostFwdCalls   int      // the count of EnsureHostForwarding calls
+	hostFwdChanged bool     // the change that EnsureHostForwarding reports
+	hostFwdErr     error    // the error that EnsureHostForwarding returns
 }
 
 func newMockNS() *mockNS {
@@ -114,6 +118,11 @@ func (m *mockNS) EnsureForwardPath(nsName string, index int, infraSubnet string)
 	return m.pathWritten, m.pathErr
 }
 
+func (m *mockNS) EnsureHostForwarding() (bool, error) {
+	m.hostFwdCalls++
+	return m.hostFwdChanged, m.hostFwdErr
+}
+
 func (m *mockNS) NamespaceForwarding(nsName string) (string, error) {
 	if m.forwarding == "" {
 		return "0", nil
@@ -123,7 +132,8 @@ func (m *mockNS) NamespaceForwarding(nsName string) (string, error) {
 
 type mockDaemon struct {
 	mu           sync.Mutex
-	healthy      map[string]bool // tailnetID -> healthy
+	healthy      map[string]bool   // tailnetID -> healthy
+	backendState map[string]string // tailnetID -> BackendState that CheckHealth returns; wins over healthy
 	startErr     map[string]error
 	stopErr      error
 	healthErr    error
@@ -216,13 +226,19 @@ func (m *mockDaemon) Stop(nsName, tailnetID string) error {
 	return nil
 }
 
-func (m *mockDaemon) CheckHealth(nsName, tailnetID string) (bool, error) {
+func (m *mockDaemon) CheckHealth(nsName, tailnetID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.healthErr != nil {
-		return false, m.healthErr
+		return "", m.healthErr
 	}
-	return m.healthy[tailnetID], nil
+	if state, ok := m.backendState[tailnetID]; ok {
+		return state, nil
+	}
+	if !m.healthy[tailnetID] {
+		return "", errors.New("tailscaled does not answer")
+	}
+	return "Running", nil
 }
 
 func (m *mockDaemon) GetSocketPath(tailnetID string) string {
@@ -310,6 +326,7 @@ func writeTestConfig(t *testing.T, tailnets ...string) string {
 	cfgPath := filepath.Join(dir, "config.yaml")
 
 	cfg := config.DefaultConfig()
+	cfg.SecretsFile = filepath.Join(filepath.Dir(cfgPath), "secrets.yaml")
 	for _, id := range tailnets {
 		cfg.Tailnets = append(cfg.Tailnets, config.Tailnet{ID: id})
 	}
@@ -919,5 +936,56 @@ func TestDiffRetriesTheAuthKeyOfANodeThatWaitsForALogin(t *testing.T) {
 	r.lastAuthAttempt = nil
 	if got := count(r.Diff(desired, actual)); got != 0 {
 		t.Fatalf("a running node got %d login attempts, want 0", got)
+	}
+}
+
+// The auth key of a tailnet moves into the secrets file, so a login retry reads that file.
+// An unreadable file records one event for each retry interval and plans no login.
+func TestDiffRetriesTheLoginWithTheKeyOfTheSecretsFile(t *testing.T) {
+	cfgPath := writeTestConfig(t, "home")
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	previous := AuthKeyResolver
+	t.Cleanup(func() { AuthKeyResolver = previous })
+
+	desired := map[string]config.Tailnet{"home": {ID: "home"}}
+	actual := map[string]*TailnetState{"home": {ID: "home", NsName: "ns-home", NsExists: true, DaemonHealthy: true, BackendState: "NeedsLogin"}}
+
+	AuthKeyResolver = func(_, secretsPath, _ string) (string, error) {
+		if secretsPath != cfg.SecretsFile {
+			t.Errorf("the retry read the secrets path %q, want %q", secretsPath, cfg.SecretsFile)
+		}
+		return "tskey-auth-secrets", nil
+	}
+	r := newTestReconciler(cfgPath, newMockNS(), newMockDaemon(), newMockRouting())
+	var keys []string
+	for _, a := range r.Diff(desired, actual) {
+		if a.Type == ActionAuthDaemon {
+			keys = append(keys, a.AuthKey)
+		}
+	}
+	if !slices.Equal(keys, []string{"tskey-auth-secrets"}) {
+		t.Errorf("the retry planned the keys %q, want the key of the secrets file", keys)
+	}
+
+	AuthKeyResolver = func(_, _, _ string) (string, error) { return "", errors.New("permission denied") }
+	r = newTestReconciler(cfgPath, newMockNS(), newMockDaemon(), newMockRouting())
+	for range 2 {
+		for _, a := range r.Diff(desired, actual) {
+			if a.Type == ActionAuthDaemon {
+				t.Error("the reconciler planned a login without a readable key")
+			}
+		}
+	}
+	var unreadable int
+	for _, e := range r.Events() {
+		if e.Type == "auth_key.unreadable" {
+			unreadable++
+		}
+	}
+	if unreadable != 1 {
+		t.Errorf("the reconciler recorded %d auth_key.unreadable events in 2 ticks, want 1", unreadable)
 	}
 }

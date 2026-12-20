@@ -126,6 +126,27 @@ test("the not-authenticated row shows a warning dot", () => {
   assert.deepEqual(rows[0].state, { word: "not authenticated", tone: "warn" });
 });
 
+test("a tailnet that needs machine authorization shows awaiting approval", () => {
+  const status = statusOf([{ id: "lab" }]);
+  const details = { lab: detailOf({ backendState: "NeedsMachineAuth" }) };
+  const rows = buildRows(status, details, {});
+  assert.deepEqual(rows[0].state, { word: "awaiting approval", tone: "warn" });
+});
+
+test("a tailnet that the daemon reports as awaiting approval shows the word, from the status alone", () => {
+  const status = statusOf([{ id: "lab" }]);
+  status.actual.lab.Health = "awaiting approval";
+  const rows = buildRows(status, {}, {});
+  assert.deepEqual(rows[0].state, { word: "awaiting approval", tone: "warn" });
+});
+
+test("a tailnet that the daemon reports as not authenticated shows the word, from the status alone", () => {
+  const status = statusOf([{ id: "lab" }]);
+  status.actual.lab.Health = "not authenticated";
+  const rows = buildRows(status, {}, {});
+  assert.deepEqual(rows[0].state, { word: "not authenticated", tone: "warn" });
+});
+
 test("the error row shows a critical dot", () => {
   const status = statusOf([{ id: "alpha", error: "the namespace does not exist" }]);
   const rows = buildRows(status, {}, {});

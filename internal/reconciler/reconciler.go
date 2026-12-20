@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,10 +22,12 @@ import (
 	"hydrascale/internal/config"
 	"hydrascale/internal/daemon"
 	"hydrascale/internal/dns"
+	"hydrascale/internal/execx"
 	"hydrascale/internal/hostaccess"
 	"hydrascale/internal/namespaces"
 	"hydrascale/internal/reach"
 	"hydrascale/internal/routing"
+	"hydrascale/internal/tsversion"
 )
 
 // ActionType represents the type of reconciliation action.
@@ -76,22 +80,28 @@ var ErrTailnetNotFound = errors.New("tailnet not found")
 
 // TailnetState represents the observed state of a single tailnet.
 type TailnetState struct {
-	ID            string
-	NsName        string
-	NsExists      bool
+	ID       string
+	NsName   string
+	NsExists bool
+	// DaemonHealthy states that tailscaled answers a status query. A logged-out
+	// tailscaled answers, so it is alive and DaemonHealthy is true for it.
 	DaemonHealthy bool
-	Routes        []routing.Route
+	// BackendState holds the state word of tailscaled, for example Running or NeedsLogin.
+	// It is empty when tailscaled does not answer.
+	BackendState string
+	// Health holds the lowercase word that every view shows for the tailscaled state:
+	// healthy, not authenticated, awaiting approval, starting, or stopped. It is empty
+	// when tailscaled does not answer.
+	Health string
+	Routes []routing.Route
 	// MeasuredReachability holds the last measurement that the daemon made of the
 	// reachability of the namespace. DaemonHealthy states that the tailscaled process
 	// runs; this field states what one packet did. The two answer different questions,
 	// therefore a namespace reports both.
 	MeasuredReachability *reach.Result `json:"measured_reachability"`
-	// BackendState is the state of the tailscaled of the namespace, such as Running or
-	// NeedsLogin, and ExitNode names the peer that the namespace uses as exit node. Both
-	// are empty when the daemon is not healthy or its status does not answer. The console
-	// reads them, so a tailnet that waits for a login is not "healthy".
-	BackendState string `json:"BackendState,omitempty"`
-	ExitNode     string `json:"ExitNode,omitempty"`
+	// ExitNode names the peer that the namespace uses as exit node. It is empty when the
+	// namespace uses none, or when tailscaled does not answer.
+	ExitNode string `json:"ExitNode,omitempty"`
 }
 
 // Event represents a structured reconciler event for debugging and future API use.
@@ -104,6 +114,17 @@ type Event struct {
 
 // Reconciler drives actual state toward desired state.
 type Reconciler struct {
+	// lookPath finds a program in PATH. A test replaces it.
+	lookPath func(string) (string, error)
+	// firewallBackend holds the value of the key firewall_backend that the daemon read at
+	// start. An empty value means iptables.
+	firewallBackend string
+	// notAuthenticated holds the last tailnet.not_authenticated message of each tailnet.
+	notAuthenticated map[string]string
+	// forwardingFailure holds the error text of the last failed net.ipv4.ip_forward write.
+	// It is empty after a write that worked.
+	forwardingFailure string
+
 	configPath  string
 	ns          namespaces.Manager
 	dm          daemon.Manager
@@ -129,6 +150,12 @@ type Reconciler struct {
 	// a host that keeps its chain adds no event on the next tick.
 	jumpPositions map[string]int
 
+	// foreignDrops holds the description of the foreign drops that the last read of the
+	// ruleset found, and foreignReadError holds the last error of that read. The reconciler
+	// records access.foreign_drop for a change of the description only.
+	foreignDrops     string
+	foreignReadError string
+
 	// dnsRefreshPending holds true for a tailnet that waits for the DNS refresh, and
 	// dnsRefreshReported holds true for a tailnet whose wait the reconciler recorded once.
 	// The restart path plans the refresh, and the refresh runs only against a tailscaled in
@@ -153,6 +180,10 @@ type Reconciler struct {
 	// A test replaces it.
 	hostUpstreams func() []string
 
+	// runner runs `tailscaled --version`. versionChecked holds true after the first check.
+	runner         execx.Runner
+	versionChecked bool
+
 	// reaper removes each host rule that names a veth device that is gone. New sets it
 	// when the namespace manager carries that ability.
 	reaper StaleRuleReaper
@@ -160,6 +191,14 @@ type Reconciler struct {
 	// access writes the compiled local rule set into the chains that the daemon owns.
 	// A test replaces it.
 	access ChainWriter
+
+	// otherWriters returns the chain writers of the backend that the daemon does not run,
+	// and remover removes the rules of one backend that a namespace holds. The backend
+	// switch and Uninstall use both. New sets them for a Reconciler that drives the live host.
+	otherWriters func(backend string) []ChainWriter
+	// backendStatePath is the file that names the backend that wrote the rules last.
+	backendStatePath string
+	remover          NamespaceRuleRemover
 
 	// access6 writes the IPv6 chains, and ipv6 writes the IPv6 path of each namespace.
 	// New sets both for a Reconciler that drives the live host. ipv6State holds the last
@@ -173,6 +212,10 @@ type Reconciler struct {
 	// path writes the host rules of the forward path of a namespace that the host does
 	// not hold. New sets it when the namespace manager carries that ability.
 	path ForwardPathWriter
+
+	// hostForwarding sets net.ipv4.ip_forward on the host. New sets it when the namespace
+	// manager carries that ability.
+	hostForwarding HostForwardingWriter
 
 	// prober measures the reachability of a namespace with one packet. A test replaces
 	// it. reachability holds the last measurement of each tailnet, because the status
@@ -205,6 +248,14 @@ type ForwardPathWriter interface {
 	// EnsureForwardPath writes each host rule of the forward path of the namespace that
 	// the host does not hold, and it returns the rules that it wrote.
 	EnsureForwardPath(nsName string, index int, infraSubnet string) ([]string, error)
+}
+
+// HostForwardingWriter makes the host forward IPv4 packets. namespaces.RealManager carries
+// the ability. A test double does not have to.
+type HostForwardingWriter interface {
+	// EnsureHostForwarding sets net.ipv4.ip_forward to 1, and it reports whether it
+	// changed the value.
+	EnsureHostForwarding() (bool, error)
 }
 
 // ChainWriter writes the compiled local rule set into the chains that the daemon owns.
@@ -355,7 +406,10 @@ func (r *Reconciler) SetChainWriter(w ChainWriter) {
 }
 
 // New creates a new Reconciler with the given dependencies.
-func New(configPath string, ns namespaces.Manager, dm daemon.Manager, rt routing.Manager, interval time.Duration, ha *hostaccess.Manager, infraSubnet string) *Reconciler {
+//
+// An Option changes one setting. The daemon passes WithFirewallBackend from the key
+// firewall_backend, and a test that passes no Option gets the iptables backend.
+func New(configPath string, ns namespaces.Manager, dm daemon.Manager, rt routing.Manager, interval time.Duration, ha *hostaccess.Manager, infraSubnet string, opts ...Option) *Reconciler {
 	if infraSubnet == "" {
 		infraSubnet = "10.200.0.0/16"
 	}
@@ -377,10 +431,14 @@ func New(configPath string, ns namespaces.Manager, dm daemon.Manager, rt routing
 		dnsRefreshReported: make(map[string]bool),
 		hostAccessRules:    make(map[string]bool),
 		reachability:       make(map[string]reach.Result),
+		lookPath:           exec.LookPath,
 		teardownHostAccess: namespaces.TeardownHostAccess,
 		setupHostAccess:    namespaces.SetupHostAccess,
 		hostUpstreams:      namespaces.HostUpstreams,
 		hostFile:           dns.NewHostFileMonitor(dns.DefaultHostResolvConf),
+	}
+	for _, opt := range opts {
+		opt(r)
 	}
 	if reaper, ok := ns.(StaleRuleReaper); ok {
 		r.reaper = reaper
@@ -388,15 +446,32 @@ func New(configPath string, ns namespaces.Manager, dm daemon.Manager, rt routing
 	if path, ok := ns.(ForwardPathWriter); ok {
 		r.path = path
 	}
+	if fwd, ok := ns.(HostForwardingWriter); ok {
+		r.hostForwarding = fwd
+	}
 	// Only a Reconciler that drives the live host writes the chains. A test that passes a
 	// namespace manager double gets no writer, and it sets one with SetChainWriter.
+	if remover, ok := ns.(NamespaceRuleRemover); ok {
+		r.remover = remover
+	}
 	if real, ok := ns.(*namespaces.RealManager); ok {
-		r.access = access.NewWriter()
-		r.access6 = access.NewWriterIPv6()
+		r.otherWriters = realBackendWriters
+		// The manager holds the firewall backend, so the namespace rules follow the key.
+		r.setupHostAccess = real.SetupHostAccess
+		r.teardownHostAccess = real.TeardownHostAccess
+		// The nftables backend writes the IPv4 and the IPv6 rules into one table, so one
+		// writer holds both and access6 stays nil.
+		if r.FirewallBackend() == config.BackendNftables {
+			r.access = access.NewNftWriter()
+		} else {
+			r.access = access.NewWriter()
+			r.access6 = access.NewWriterIPv6()
+		}
 		r.ipv6 = real
 		// Only a Reconciler that drives the live host sends a packet. A test that passes
 		// a namespace manager double gets no prober, and it sets one with SetProber.
 		r.prober = reach.New()
+		r.runner = execx.OSRunner{}
 	}
 	if ha != nil {
 		ha.SetEventRecorder(r.RecordEvent)
@@ -483,8 +558,13 @@ func (r *Reconciler) ActualState() (map[string]*TailnetState, error) {
 		}
 
 		// Check daemon health with timeout
-		healthy, _ := r.dm.CheckHealth(nsName, tailnetID)
+		backendState, healthErr := r.dm.CheckHealth(nsName, tailnetID)
+		healthy := healthErr == nil
 		state.DaemonHealthy = healthy
+		if healthy {
+			state.BackendState = backendState
+			state.Health = HealthWord(backendState)
+		}
 
 		// Get routes if daemon is healthy
 		if healthy {
@@ -495,7 +575,6 @@ func (r *Reconciler) ActualState() (map[string]*TailnetState, error) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if status, err := r.dm.GetStatus(ctx, nsName, tailnetID); err == nil && status != nil {
-				state.BackendState = status.BackendState
 				state.ExitNode = exitNodeOf(status)
 			}
 			cancel()
@@ -541,6 +620,27 @@ func exitNodeOf(status *daemon.TailscaleStatus) string {
 	return ""
 }
 
+// HealthWord maps a BackendState of tailscaled to the word that the views show.
+// Only Running is healthy. NeedsLogin and NeedsMachineAuth need an operator, and a
+// restart of tailscaled does not change them. They take two words, because the operator
+// logs in the first and an administrator of the tailnet approves the second. An unknown
+// value reads as starting, because tailscaled has not reached a state that the daemon
+// knows.
+func HealthWord(backendState string) string {
+	switch backendState {
+	case "Running":
+		return "healthy"
+	case "NeedsLogin":
+		return "not authenticated"
+	case "NeedsMachineAuth":
+		return "awaiting approval"
+	case "Stopped":
+		return "stopped"
+	default:
+		return "starting"
+	}
+}
+
 // lastReachability returns the measurement that the last tick made for the tailnet.
 // The status route reads the state between two ticks, therefore it reads the stored
 // measurement and it sends no packet of its own. A tailnet with no measurement yet gets
@@ -557,6 +657,10 @@ func (r *Reconciler) lastReachability(tailnetID string) *reach.Result {
 	}
 	return &res
 }
+
+// AuthKeyResolver returns the auth key of a new tailnet.
+// Tests replace it, so that no test reads a secrets file of the host. See #509.
+var AuthKeyResolver = config.ResolveAuthKey
 
 // Diff computes the actions needed to move from actual to desired state.
 func (r *Reconciler) Diff(desired map[string]config.Tailnet, actual map[string]*TailnetState) []Action {
@@ -611,7 +715,17 @@ func (r *Reconciler) Diff(desired map[string]config.Tailnet, actual map[string]*
 			actions = append(actions, Action{Type: ActionCreateNS, TailnetID: id, NsName: ns})
 			actions = append(actions, Action{Type: ActionStartDaemon, TailnetID: id, NsName: ns})
 			// If an auth key is available, schedule authorization after daemon start
-			authKey := config.ResolveAuthKey(id, desired[id].AuthKey)
+			// Without a loaded configuration the daemon knows no secrets path, so it reads
+			// no file. The empty path makes the secrets file absent.
+			secretsPath := ""
+			if cfgErr == nil {
+				secretsPath = cfg.SecretsFile
+			}
+			authKey, keyErr := AuthKeyResolver(id, secretsPath, desired[id].AuthKey)
+			if keyErr != nil {
+				// The error holds a path and a reason, never a key.
+				r.emit("auth_key.unreadable", id, keyErr.Error())
+			}
 			if authKey != "" {
 				var controlURL string
 				if cfgErr == nil {
@@ -642,12 +756,19 @@ func (r *Reconciler) Diff(desired map[string]config.Tailnet, actual map[string]*
 			// still waits and that holds an auth key gets a new attempt, at most once per
 			// authRetryInterval.
 			if state.BackendState == "NeedsLogin" {
-				if authKey := config.ResolveAuthKey(id, desired[id].AuthKey); authKey != "" && r.authRetryDue(id) {
-					var controlURL string
-					if cfgErr == nil {
-						controlURL = config.ResolveControlURL(desired[id].ControlURL, cfg.ControlURL)
+				secretsPath, controlURL := "", ""
+				if cfgErr == nil {
+					secretsPath = cfg.SecretsFile
+					controlURL = config.ResolveControlURL(desired[id].ControlURL, cfg.ControlURL)
+				}
+				authKey, keyErr := AuthKeyResolver(id, secretsPath, desired[id].AuthKey)
+				if (keyErr != nil || authKey != "") && r.authRetryDue(id) {
+					if keyErr != nil {
+						// The error holds a path and a reason, never a key.
+						r.emit("auth_key.unreadable", id, keyErr.Error())
+					} else {
+						actions = append(actions, Action{Type: ActionAuthDaemon, TailnetID: id, NsName: ns, AuthKey: authKey, ControlURL: controlURL})
 					}
-					actions = append(actions, Action{Type: ActionAuthDaemon, TailnetID: id, NsName: ns, AuthKey: authKey, ControlURL: controlURL})
 				}
 			}
 			// Daemon healthy, sync routes
@@ -732,6 +853,11 @@ func (r *Reconciler) pruneHostAccess(desired map[string]config.Tailnet) {
 	}
 }
 
+// StateDir is the directory that holds the state of each tailnet and the reconcile lock.
+// The daemon never changes it. A test points it at a temporary directory, because a test
+// that runs as root otherwise removes the state of a live tailnet.
+var StateDir = daemon.DefaultStateDir
+
 // safeStateDir returns the state directory for a tailnet id and whether it is
 // safe to operate on. It guards the root-level state-dir RemoveAll (#32) against
 // path traversal: the id must be a valid tailnet id AND resolve to a direct
@@ -740,8 +866,8 @@ func safeStateDir(tailnetID string) (string, bool) {
 	if !config.IsValidID(tailnetID) {
 		return "", false
 	}
-	dir := filepath.Join(daemon.DefaultStateDir, tailnetID)
-	if filepath.Dir(dir) != filepath.Clean(daemon.DefaultStateDir) {
+	dir := filepath.Join(StateDir, tailnetID)
+	if filepath.Dir(dir) != filepath.Clean(StateDir) {
 		return "", false
 	}
 	return dir, true
@@ -1031,6 +1157,7 @@ func (r *Reconciler) Reconcile() error {
 	r.emit("reconcile_start", "", "")
 
 	r.checkHostFile()
+	r.checkTailscaledVersion()
 
 	desired, err := r.DesiredState()
 	if err != nil {
@@ -1054,6 +1181,7 @@ func (r *Reconciler) Reconcile() error {
 	// configuration file and not the live host, so a namespace that this tick creates gets
 	// its rules on this tick.
 	in, compiled := r.applyAccess()
+	forwardingErr := r.ensureHostForwarding()
 	r.ensureForwardPath(desired, actual)
 	if compiled {
 		r.applyIPv6(in, desired, actual)
@@ -1072,6 +1200,10 @@ func (r *Reconciler) Reconcile() error {
 	r.checkDNSProtection(desired)
 
 	r.checkNamespaceForwarding(desired)
+
+	r.reportForeignDrops()
+
+	r.reportNotAuthenticated(actual, forwardingErr)
 
 	if len(actions) == 0 {
 		r.emit("reconcile_complete", "", "no changes needed")
@@ -1104,6 +1236,9 @@ func (r *Reconciler) applyAccess() (accessInput, bool) {
 	if err != nil {
 		r.emit("access.write_failed", "", err.Error())
 		return accessInput{}, false
+	}
+	if r.FirewallBackend() == config.BackendNftables {
+		return r.applyNftAccess(writer, in)
 	}
 	set, compiled := in.set, in.compiled
 
@@ -1147,6 +1282,13 @@ func (r *Reconciler) AccessDiff() ([]string, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), accessTimeout)
 	defer cancel()
+	if r.FirewallBackend() == config.BackendNftables {
+		compiled, err := r.compileNft(in)
+		if err != nil {
+			return nil, err
+		}
+		return writer.Check(ctx, compiled)
+	}
 	diffs, err := writer.Check(ctx, in.compiled)
 	if err != nil {
 		return nil, err
@@ -1172,11 +1314,15 @@ func (r *Reconciler) AccessDiff() ([]string, error) {
 // accessInput holds what one tick reads from the configuration file for the local rule
 // set, and the compiled IPv4 rules.
 type accessInput struct {
-	set      access.RuleSet
-	devices  map[string]string
-	ports    map[string]int
-	ipv6     bool
-	compiled access.Compiled
+	set     access.RuleSet
+	devices map[string]string
+	ports   map[string]int
+	ipv6    bool
+	// dnsAddress is the bind address of the DNS forwarder, in the form host:port.
+	dnsAddress string
+	// upstreams holds the DNS upstreams of the resolv.conf file of each namespace.
+	upstreams []string
+	compiled  access.Compiled
 }
 
 // compileAccess returns the local rule set of the configuration file and its compiled
@@ -1211,12 +1357,13 @@ func (r *Reconciler) compileAccess() (accessInput, error) {
 		return accessInput{}, err
 	}
 
-	topo := access.Topology{Devices: devices, DNSAddress: bindAddress, Ports: ports, Upstreams: r.hostUpstreams()}
+	upstreams := r.hostUpstreams()
+	topo := access.Topology{Devices: devices, DNSAddress: bindAddress, Ports: ports, Upstreams: upstreams}
 	compiled, err := access.Compile(set, topo, tail)
 	if err != nil {
 		return accessInput{}, fmt.Errorf("compile the local rule set: %w", err)
 	}
-	return accessInput{set: set, devices: devices, ports: ports, ipv6: cfg.IPv6, compiled: compiled}, nil
+	return accessInput{set: set, devices: devices, ports: ports, ipv6: cfg.IPv6, dnsAddress: bindAddress, upstreams: upstreams, compiled: compiled}, nil
 }
 
 // declaredRules returns the rules whose endpoints the configuration file still declares.
@@ -1311,7 +1458,14 @@ func describeHostFile(state dns.HostFileState) string {
 }
 
 // Loop runs the reconciliation loop until the context is cancelled.
+//
+// Loop first moves the rules to the backend of the key firewall_backend when the host holds
+// the rules of the other backend (FR-nft-53). Loop returns the error of a failed write, so
+// the daemon stops with the message and the old rules stay.
 func (r *Reconciler) Loop(ctx context.Context) error {
+	if err := r.SwitchBackend(); err != nil {
+		return err
+	}
 	r.reapStaleRules()
 
 	// Run once immediately
@@ -1340,7 +1494,9 @@ func (r *Reconciler) Loop(ctx context.Context) error {
 // through a device name that a later namespace can take, and no cycle removes it, because
 // the reconciler drives the tailnets that the configuration file declares.
 func (r *Reconciler) reapStaleRules() {
-	if r.reaper == nil {
+	// FR-nft-68: the rewrite of the whole table replaces the reaper, and the compiler names
+	// only the devices of the declared tailnets.
+	if r.reaper == nil || r.FirewallBackend() == config.BackendNftables {
 		return
 	}
 	count, err := r.reaper.ReapStaleRules()
@@ -1362,12 +1518,89 @@ func (r *Reconciler) removeLegacyRules() {
 	if r.reaper == nil {
 		return
 	}
+	// FR-nft-70: a host with no iptables program holds no version 0.9 rule, and the skipped
+	// step is no error.
+	if r.FirewallBackend() == config.BackendNftables {
+		if _, err := r.lookPath("iptables"); err != nil {
+			return
+		}
+	}
 	count, err := r.reaper.RemoveLegacyForwardRules()
 	if err != nil {
 		r.emit("teardown.failed", "", fmt.Sprintf("remove the version 0.9 forward rules: %v", err))
 	}
 	if count > 0 {
 		r.emit("rules.reaped", "", fmt.Sprintf("%d version 0.9 forward rules", count))
+	}
+}
+
+// ensureHostForwarding sets net.ipv4.ip_forward to 1 and records access.host_forwarding when
+// it changed the value. The daemon does not rely on Docker for the value, because Docker
+// with its nftables backend does not set it. See issue #494.
+// It returns the error of the write, so that a later step can name the sysctl.
+func (r *Reconciler) ensureHostForwarding() error {
+	if r.hostForwarding == nil {
+		return nil
+	}
+	changed, err := r.hostForwarding.EnsureHostForwarding()
+	if err != nil {
+		// A host with a read-only /proc/sys fails on each tick. One event for one error
+		// text keeps the failure from pushing every other event out of the buffer.
+		r.mu.Lock()
+		same := r.forwardingFailure == err.Error()
+		r.forwardingFailure = err.Error()
+		r.mu.Unlock()
+		if !same {
+			r.emit("access.write_failed", "", err.Error())
+		}
+		return err
+	}
+	r.mu.Lock()
+	r.forwardingFailure = ""
+	r.mu.Unlock()
+	if changed {
+		r.emit("access.host_forwarding", "", "set net.ipv4.ip_forward to 1")
+	}
+	return nil
+}
+
+// reportNotAuthenticated records tailnet.not_authenticated for each tailnet that waits for
+// a login or for the approval of an administrator. It records tailnet.starting for a tailnet in the state starting when the daemon
+// could not set net.ipv4.ip_forward, because tailscaled reports NoState while the host does
+// not forward. See issue #494. When the daemon could not set net.ipv4.ip_forward, the message names the sysctl,
+// because a host that does not forward keeps the tailnet from reaching its control server.
+// It records an event again only when the message changes, so a tailnet that waits for a
+// login does not fill the event log on each tick.
+func (r *Reconciler) reportNotAuthenticated(actual map[string]*TailnetState, forwardingErr error) {
+	for id, state := range actual {
+		r.mu.Lock()
+		if r.notAuthenticated == nil {
+			r.notAuthenticated = make(map[string]string)
+		}
+		eventType := "tailnet.not_authenticated"
+		var msg string
+		switch {
+		case state.Health == "not authenticated":
+			msg = "tailscaled reports " + state.BackendState + ", so it waits for a login"
+		case state.Health == "awaiting approval":
+			msg = "tailscaled reports " + state.BackendState + ", so it waits for the approval of an administrator of the tailnet"
+		case state.Health == "starting" && forwardingErr != nil:
+			eventType = "tailnet.starting"
+			msg = "tailscaled reports " + state.BackendState + ", so it has not started"
+		default:
+			delete(r.notAuthenticated, id)
+			r.mu.Unlock()
+			continue
+		}
+		if forwardingErr != nil {
+			msg += "; the daemon could not set net.ipv4.ip_forward: " + forwardingErr.Error()
+		}
+		same := r.notAuthenticated[id] == msg
+		r.notAuthenticated[id] = msg
+		r.mu.Unlock()
+		if !same {
+			r.emit(eventType, id, msg)
+		}
 	}
 }
 
@@ -1380,7 +1613,9 @@ func (r *Reconciler) removeLegacyRules() {
 // namespace again. Risk R7 names this. ensureForwardPath runs on a namespace that already
 // exists, so the repair arrives on the next tick.
 func (r *Reconciler) ensureForwardPath(desired map[string]config.Tailnet, actual map[string]*TailnetState) {
-	if r.path == nil {
+	// With the backend nftables, the host table holds the forward path, and the table write of
+	// the same tick repairs it (FR-nft-40, FR-nft-41).
+	if r.path == nil || r.FirewallBackend() == config.BackendNftables {
 		return
 	}
 	for id := range desired {
@@ -1678,6 +1913,21 @@ func (r *Reconciler) Shutdown() error {
 			errs = append(errs, fmt.Errorf("remove the local rule chains: %w", err))
 		}
 	}
+	// The nftables backend keeps one table in each namespace, and the table goes with the
+	// daemon. The iptables backend removes no namespace rule here: the namespaces stay on the
+	// host, and a removed rule would read as a lost rule at the next start.
+	if r.FirewallBackend() == config.BackendNftables {
+		var nsNames []string
+		for _, state := range actual {
+			if state.NsExists {
+				nsNames = append(nsNames, state.NsName)
+			}
+		}
+		sort.Strings(nsNames)
+		if _, err := r.removeNamespaceRules(config.BackendNftables, nsNames); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if r.ha != nil {
 		if err := r.ha.TeardownAll(); err != nil {
 			errs = append(errs, fmt.Errorf("remove the host access state: %w", err))
@@ -1768,7 +2018,7 @@ func isRoutineEvent(eventType, message string) bool {
 // lockPathFor returns the lock file path for a given config path.
 // Uses the state directory if writable, otherwise falls back to the config's directory.
 func lockPathFor(configPath string) string {
-	stateDir := daemon.DefaultStateDir
+	stateDir := StateDir
 	// Check if we can write to the state directory
 	testPath := filepath.Join(stateDir, ".lock-test")
 	if f, err := os.Create(testPath); err == nil {
@@ -1797,4 +2047,42 @@ func acquireLock(path string) (func(), error) {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
+}
+
+// SetRunner replaces the runner that the version check of tailscaled uses. A Reconciler
+// with no runner skips the check. New sets a runner for a Reconciler that drives the host.
+func (r *Reconciler) SetRunner(run execx.Runner) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.runner = run
+}
+
+// checkTailscaledVersion records the event tailscaled.version_unsafe when the tailscaled
+// of the host is older than tsversion.Minimum, or when its version is unreadable.
+// It runs once, before the first tick starts a namespace tailscaled. It never stops the
+// tick: a daemon that refuses to start removes the access of the operator to every tailnet
+// after an update of Hydrascale.
+func (r *Reconciler) checkTailscaledVersion() {
+	r.mu.Lock()
+	run := r.runner
+	done := r.versionChecked
+	r.versionChecked = true
+	r.mu.Unlock()
+	if run == nil || done {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := tsversion.Check(ctx, run)
+	switch {
+	case err != nil:
+		r.emit("tailscaled.version_unsafe", "", fmt.Sprintf(
+			"the daemon cannot read the version of tailscaled, so it cannot confirm the minimum %s: %v",
+			tsversion.Minimum, err))
+	case !res.Safe:
+		r.emit("tailscaled.version_unsafe", "", fmt.Sprintf(
+			"tailscaled %s is older than the minimum %s. Update tailscaled. Versions before %s hold known security defects.",
+			res.Found, res.Minimum, res.Minimum))
+	}
 }

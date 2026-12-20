@@ -10,7 +10,6 @@
 
 import { registerView, requestJSON } from "./app.js";
 import { appendBreakable } from "./text.js";
-import { backendStateOf } from "./board.js";
 
 /** The rule that config.IsValidID applies. internal/ui/namespaces_test.go compares it. */
 export const IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
@@ -56,6 +55,9 @@ function stateOf(status, detail, id, removing) {
   if (detail && detail.backend_state === "NeedsLogin") {
     return { word: "not authenticated", tone: "warn" };
   }
+  if (detail && detail.backend_state === "NeedsMachineAuth") {
+    return { word: "awaiting approval", tone: "warn" };
+  }
   if (status.paused_states && status.paused_states[id]) {
     return { word: "paused", tone: "" };
   }
@@ -66,7 +68,16 @@ function stateOf(status, detail, id, removing) {
   if (!actual.DaemonHealthy) {
     return { word: "not healthy", tone: "crit" };
   }
-  return backendStateOf(actual.BackendState) || { word: "healthy", tone: "ok" };
+  switch (actual.Health) {
+    case "not authenticated":
+    case "awaiting approval":
+    case "starting":
+      return { word: actual.Health, tone: "warn" };
+    case "stopped":
+      return { word: "stopped", tone: "" };
+    default:
+      return { word: "healthy", tone: "ok" };
+  }
 }
 
 /**

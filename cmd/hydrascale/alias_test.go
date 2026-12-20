@@ -13,6 +13,9 @@ import (
 
 // withConfig writes body to a temporary configuration file and points the CLI at it.
 // withConfig restores the previous path when the test ends.
+// rootCommand resets the path, because it registers the flag --config with an empty
+// default. A test that executes the root command must also pass "--config" with the
+// returned path. Without it, the command reads and writes the configuration of the host.
 func withConfig(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
@@ -91,12 +94,18 @@ func TestAddCmd_refuses_an_id_that_is_the_alias_of_a_tailnet(t *testing.T) {
 	}
 
 	cmd := rootCommand()
-	cmd.SetArgs([]string{"add", "alias1"})
+	cmd.SetArgs([]string{"--config", path, "add", "alias1"})
 	cmd.SetOut(&strings.Builder{})
 	cmd.SetErr(&strings.Builder{})
 
-	if err := cmd.Execute(); err == nil {
+	err = cmd.Execute()
+	if err == nil {
 		t.Fatal("add returned no error, want a refusal")
+	}
+	// The text of the refusal shows that the command read the temporary file. A missing or
+	// unreadable configuration of the host also returns an error.
+	if !strings.Contains(err.Error(), "is the alias of the tailnet Tk4738291056CNTRL") {
+		t.Errorf("error = %q, want the refusal of the alias", err)
 	}
 
 	after, err := os.ReadFile(path)
@@ -210,5 +219,35 @@ func TestResolveRef_names_the_need_for_read_access_when_the_file_is_unreadable(t
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
+	}
+}
+
+func TestPrintStatusTable_shows_not_authenticated_for_a_logged_out_tailnet(t *testing.T) {
+	desired := map[string]config.Tailnet{"lab": {ID: "lab"}}
+	actual := map[string]*reconciler.TailnetState{
+		"lab": {ID: "lab", NsExists: true, DaemonHealthy: true, BackendState: "NeedsLogin", Health: "not authenticated"},
+	}
+
+	out := captureStdout(t, func() {
+		printStatusTable(desired, actual, nil, nil, nil)
+	})
+
+	if !strings.Contains(out, "not authenticated") || strings.Contains(out, "healthy") {
+		t.Errorf("the status table does not show not authenticated alone:\n%s", out)
+	}
+}
+
+func TestPrintStatusTable_shows_healthy_for_a_running_tailnet(t *testing.T) {
+	desired := map[string]config.Tailnet{"lab": {ID: "lab"}}
+	actual := map[string]*reconciler.TailnetState{
+		"lab": {ID: "lab", NsExists: true, DaemonHealthy: true, BackendState: "Running", Health: "healthy"},
+	}
+
+	out := captureStdout(t, func() {
+		printStatusTable(desired, actual, nil, nil, nil)
+	})
+
+	if !strings.Contains(out, "healthy") {
+		t.Errorf("the status table does not show healthy:\n%s", out)
 	}
 }

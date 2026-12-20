@@ -29,6 +29,7 @@ function poll(tailnets) {
       NsName: `ns-${id}`,
       NsExists: state.ns !== false,
       DaemonHealthy: state.healthy !== false,
+      Health: state.health,
       measured_reachability: { state: state.reach || "reachable", target: "1.1.1.1" },
     };
     nodes.push({ id, kind: "tailnet", peers: state.peers || 0, veth: "10.200.0.2" });
@@ -76,6 +77,22 @@ test("the state words match the namespace view", () => {
   });
   const words = Object.fromEntries(buildBoard(status, model).map((row) => [row.id, row.state.word]));
   assert.deepEqual(words, { alpha: "healthy", beta: "not healthy", gamma: "no namespace" });
+});
+
+test("a logged-out tailscaled shows not authenticated and not healthy", () => {
+  const { status, model } = poll({
+    alpha: { health: "healthy" },
+    beta: { health: "not authenticated" },
+    gamma: { health: "starting" },
+    delta: { health: "stopped" },
+    epsilon: { health: "awaiting approval" },
+  });
+  const rows = Object.fromEntries(buildBoard(status, model).map((row) => [row.id, row.state]));
+  assert.deepEqual(rows.alpha, { tone: "ok", word: "healthy" });
+  assert.deepEqual(rows.beta, { tone: "warn", word: "not authenticated" });
+  assert.deepEqual(rows.gamma, { tone: "warn", word: "starting" });
+  assert.deepEqual(rows.delta, { tone: "", word: "stopped" });
+  assert.deepEqual(rows.epsilon, { tone: "warn", word: "awaiting approval" });
 });
 
 test("the verdict states every tailnet as healthy when no row holds a fault", () => {
@@ -151,10 +168,11 @@ test("app.css hides the optional columns on a phone and turns over no cell under
 
 test("a daemon that waits for a login is not healthy on the board, and the row is a fault", () => {
   // The daemon answers its health check while it waits for a login, so the board reads
-  // the backend state that the reconciler adds to the poll.
+  // the health word that the reconciler derives from the backend state.
   const { status, model } = poll({ alpha: {}, beta: {} });
   status.actual.alpha.BackendState = "Running";
   status.actual.beta.BackendState = "NeedsLogin";
+  status.actual.beta.Health = "not authenticated";
   const rows = buildBoard(status, model);
   assert.deepEqual(rows.map((row) => row.id), ["beta", "alpha"]);
   assert.deepEqual(rows[0].state, { tone: "warn", word: "not authenticated" });

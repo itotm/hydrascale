@@ -62,25 +62,25 @@ export function stateOf(status, id) {
   if (!actual.DaemonHealthy) {
     return { tone: "crit", word: "not healthy" };
   }
-  return backendStateOf(actual.BackendState) || { tone: "ok", word: "healthy" };
+  return healthOf(actual);
 }
 
 /**
- * backendStateOf returns the state of a daemon that answers but does not run the tailnet,
- * or null when it runs or the poll holds no backend state. A daemon that waits for a login
- * answers its health check, so only the backend state tells it apart from a working one.
+ * healthOf returns the word of a tailscaled that answers. Only the Running state reads
+ * healthy. A logged-out tailscaled answers too, so the daemon sends the word it derived
+ * from the BackendState. A reply without the field reads healthy, as before.
  */
-export function backendStateOf(backend) {
-  if (!backend || backend === "Running") {
-    return null;
+function healthOf(actual) {
+  switch (actual.Health) {
+    case "not authenticated":
+    case "awaiting approval":
+    case "starting":
+      return { tone: "warn", word: actual.Health };
+    case "stopped":
+      return { tone: "", word: "stopped" };
+    default:
+      return { tone: "ok", word: "healthy" };
   }
-  const words = {
-    NeedsLogin: "not authenticated",
-    NeedsMachineAuth: "awaiting approval",
-    Stopped: "stopped",
-    Starting: "starting",
-  };
-  return { tone: "warn", word: words[backend] || backend.toLowerCase() };
 }
 
 /**

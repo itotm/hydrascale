@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"hydrascale/internal/daemon"
 	"hydrascale/internal/dns"
@@ -49,12 +48,6 @@ type Manager struct {
 
 	mu      sync.Mutex
 	dnsMode string // "hosts" or "resolved"
-
-	// skipMu guards skipLogged, which holds the time each "writes no route" line last
-	// reached the log. The reconciler checks the routes every tick, and a line that states
-	// the same fact every ten seconds filled the journal.
-	skipMu     sync.Mutex
-	skipLogged map[string]time.Time
 
 	// noHostIPv6 holds the negation of the configuration key host_ipv6. With the value
 	// true, the Manager writes no IPv6 route, no IPv6 routing policy rule and no IPv6
@@ -98,6 +91,11 @@ type Manager struct {
 	// previous tick. syncDNS writes a line that is absent from the set and it drops a line
 	// that is gone, so the reconcile loop does not repeat the line on every tick.
 	reportedDrops map[string]bool
+
+	// reportedSkips holds the skip lines of the previous tick for each tailnet and address
+	// family, joined into one string. filterWritableRoutes writes the lines only when the
+	// string changes, so a steady skip does not repeat on every tick. See issue #522.
+	reportedSkips map[string]string
 }
 
 // NewManager creates a new host access Manager.
@@ -247,6 +245,10 @@ func (m *Manager) Teardown(tailnetID string) error {
 	if exists {
 		delete(m.activeTailnets, tailnetID)
 	}
+	delete(m.reportedSkips, tailnetID+"|v4")
+	delete(m.reportedSkips, tailnetID+"|v6")
+	delete(m.reportedSkips, tailnetID+siblingSkips+"|v4")
+	delete(m.reportedSkips, tailnetID+siblingSkips+"|v6")
 	m.mu.Unlock()
 
 	var errs []error
@@ -284,6 +286,7 @@ func (m *Manager) TeardownAll() error {
 		tailnets[k] = v
 	}
 	m.activeTailnets = make(map[string]TailnetPeers)
+	m.reportedSkips = nil
 	m.mu.Unlock()
 
 	var errs []error

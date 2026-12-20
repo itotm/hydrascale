@@ -31,15 +31,14 @@ well, together with the changes below.
   busy" when `/usr/local` is a symlink; two tailnets could share the same veth addresses;
   an unknown `host_dns.mode` loaded silently; the journal got 13 identical lines every
   10 seconds and the routine ticks pushed the real events out of the event list;
-  `exit_node` is now reported as not applied instead of being silently ignored; the
-  overview showed a tailnet waiting for a login as healthy, and its auth key was never
-  retried; host access added by a reload did nothing until a restart; a removed tailnet
+  `exit_node` is now reported as not applied instead of being silently ignored; the auth
+  key of a tailnet waiting for a login was never retried; host access added by a reload did nothing until a restart; a removed tailnet
   could keep its host names; a subnet route that two tailnets accept flapped between them;
   a route table that did not exist yet for IPv6 stopped the IPv4 route sync.
   With `access.mode: enforce`, a namespace could not reach a DNS upstream on the local
   network (for example a LAN resolver copied from the host), so tailscaled reported "Tailscale
   can't reach the configured DNS servers": port 53 to the upstreams of the namespace
-  `resolv.conf` is now always allowed.
+  `resolv.conf` is now always allowed, with the `iptables` and the `nftables` backend.
 - The fork publishes no documentation site. Its two new keys are described in
   [docs/site/reference/configuration.md](docs/site/reference/configuration.md) and
   [docs/site/security/console.md](docs/site/security/console.md).
@@ -52,4 +51,8 @@ same files as the upstream archives.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
+MIT. See [LICENSE](LICENSE).
+
+---
+
+<sub>Built by <a href="https://github.com/Crank-Git">Crank</a> · <a href="https://github.com/Crank-Git">More projects</a></sub>
