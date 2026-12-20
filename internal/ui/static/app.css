@@ -1150,6 +1150,10 @@ svg.flow{max-width:100%; height:auto; display:block; overflow:visible; margin:0 
 .peers-name{font-weight:var(--fw-regular); min-width:270px}
 .peers-name-line{display:grid; grid-template-columns:auto minmax(0,max-content) auto; justify-content:start; align-items:center; gap:2px var(--sp-3)}
 .peers-name-line .badge{white-space:nowrap}
+/* The track already holds the name to the width of the cell. A percentage limit against a
+   track that takes its width from the name rounds below that width in Firefox, and a short
+   name then wraps. */
+.peers-name-line .copy{max-width:none}
 /* The icon of a value inside the table floats beside it and shows under the pointer, so
    every column keeps its width for text. */
 .peers-table tr.peer .copy{position:relative}
